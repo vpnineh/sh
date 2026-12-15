@@ -1,0 +1,51 @@
+name: Shadowmere Serverless Engine
+
+on:
+  schedule:
+    - cron: '0 * * * *'  # اجرا هر ۱ ساعت یک‌بار
+  workflow_dispatch:     # قابلیت اجرای دستی
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download sing-box
+        run: |
+          URL=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.assets[] | select(.name | test("linux-amd64\\.tar\\.gz$")) | .browser_download_url' | head -n 1)
+          curl -L "$URL" -o sing-box.tar.gz
+          tar -xzf sing-box.tar.gz
+          mv sing-box-*/sing-box ./sing-box
+          chmod +x ./sing-box
+          rm -rf sing-box.tar.gz sing-box-*
+
+      - name: Download GeoLite2 City Database
+        run: |
+          curl -L "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb" -o GeoLite2-City.mmdb
+
+      - name: Run main.py
+        run: python main.py
+
+      - name: Clean temporary files
+        run: rm -f sing-box GeoLite2-City.mmdb
+
+      - name: Commit DB and Outputs
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add database.json output/
+          git diff --quiet && git diff --staged --quiet || (git commit -m "Update proxy database and subscriptions" && git push)
