@@ -16,22 +16,23 @@ import geoip2.database
 
 # ================= تنظیمات اصلی =================
 SUBS_FILE = "subscriptions.txt"
-DB_FILE = "database.json"
-OUTPUT_DIR = "output"
+STATE_FILE = "state.json"      # فقط برای نگه داشتن آمار Uptime بین اجراها
+OUTPUT_DIR = "sub"             # پوشه نهایی فایل‌های سابسکریپشن
 SINGBOX_BIN = "./sing-box"
 GEOIP_DB = "GeoLite2-City.mmdb"
 
-# منطق حذف و پایداری Shadowmere
-MIN_CHECKS_BEFORE_PRUNE = 3    # حداقل دفعات تست قبل از حذف سرور قدیمی
-MIN_UPTIME_PERCENT = 30.0      # حداقل درصد پایداری برای ماندن در دیتابیس
+# منطق پایداری و حذف (مشابه Shadowmere)
+MIN_CHECKS_BEFORE_PRUNE = 3    # حداقل دفعات تست قبل از حذف سرور ضعیف
+MIN_UPTIME_PERCENT = 30.0      # حداقل درصد پایداری برای ماندن
 MAX_NEW_PER_RUN = 150          # سقف کانفیگ‌های جدید در هر اجرا
 MAX_WORKERS = 15               # تعداد تست هم‌زمان
 
-# تنظیمات تست واقعی و دانلود
-CONNECT_TIMEOUT = 6            # تایم‌اوت اتصال اولیه (ثانیه)
-DOWNLOAD_BYTES = 1048576       # حجم فایل تست دانلود (1 مگابایت)
-DOWNLOAD_TIMEOUT = 15          # حداکثر زمان مجاز برای دانلود (ثانیه)
-MIN_SPEED_KBPS = 150           # حداقل سرعت دانلود قابل قبول (KB/s)
+# تنظیمات تست اتصال و سرعت
+CONNECT_TIMEOUT = 6            # تایم‌اوت گرفتن IP خروجی (ثانیه)
+ENABLE_SPEED_TEST = True       # اگر False باشد، دقیقاً مثل Shadowmere فقط اتصال را چک می‌کند
+DOWNLOAD_BYTES = 1048576       # حجم تست دانلود (1 مگابایت)
+DOWNLOAD_TIMEOUT = 15          # تایم‌اوت دانلود (ثانیه)
+MIN_SPEED_KBPS = 150           # حداقل سرعت قابل قبول (KB/s)
 # ================================================
 
 
@@ -41,25 +42,24 @@ def fix_b64(data: str) -> str:
 
 
 def country_code_to_flag(code: str) -> str:
-    """تبدیل کد دوحرفی کشور (مثل FR) به ایموجی پرچم (🇫🇷)"""
     if not code or len(code) != 2:
         return "🌐"
     return "".join(chr(127397 + ord(c)) for c in code.upper())
 
 
-def load_db() -> dict:
-    if os.path.exists(DB_FILE):
+def load_state() -> dict:
+    if os.path.exists(STATE_FILE):
         try:
-            with open(DB_FILE, "r", encoding="utf-8") as f:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception:
             return {}
     return {}
 
 
-def save_db(db: dict):
-    with open(DB_FILE, "w", encoding="utf-8") as f:
-        json.dump(db, f, indent=2, ensure_ascii=False)
+def save_state(state: dict):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2, ensure_ascii=False)
 
 
 def resolve_ip(host: str):
@@ -70,7 +70,7 @@ def resolve_ip(host: str):
 
 
 def parse_ss(link: str):
-    """استانداردسازی کلید Shadowsocks و استخراج IP برای حذف تکراری‌ها"""
+    """استانداردسازی لینک Shadowsocks و ساخت کلید یکتا"""
     try:
         clean_link = link.split("#")[0].strip()
         if not clean_link.startswith("ss://"):
@@ -94,19 +94,18 @@ def parse_ss(link: str):
         host = host.strip("[]")
         port = int(port_str)
 
-        ip = resolve_ip(host)
-        if not ip:
+        entry_ip = resolve_ip(host)
+        if not entry_ip:
             return None
 
-        # کلید یکتا بر اساس IP و Port برای حذف تکراری‌ها
-        dedup_key = f"{ip}:{port}"
+        dedup_key = f"{entry_ip}:{port}"
         b64_cred = base64.urlsafe_b64encode(f"{method}:{password}".encode()).decode().rstrip("=")
         normalized_url = f"ss://{b64_cred}@{host}:{port}"
 
         return {
             "key": dedup_key,
             "url": normalized_url,
-            "ip": ip,
+            "entry_ip": entry_ip,
             "host": host,
             "port": port,
             "method": method,
@@ -117,7 +116,7 @@ def parse_ss(link: str):
 
 
 def poll_subscriptions() -> dict:
-    """خواندن لینک‌های ساب و حذف تکراری‌ها بر اساس IP:Port"""
+    """دریافت و تجمیع کانفیگ‌ها از فایل subscriptions.txt"""
     found_proxies = {}
     if not os.path.exists(SUBS_FILE):
         return found_proxies
@@ -145,12 +144,9 @@ def poll_subscriptions() -> dict:
 
 
 def get_location_info(ip: str, geo_reader) -> dict:
-    """تشخیص دقیق پرچم، شهر، استان و کشور (مشابه 🇫🇷 Paris, IDF, France)"""
-    default_info = {
-        "country_code": "XX",
-        "location_tag": "🌐 Unknown",
-    }
-    if not geo_reader:
+    """تشخیص پرچم، شهر، استان و کشور بر اساس IP خروجی واقعی"""
+    default_info = {"country_code": "XX", "location_tag": "🌐 Unknown"}
+    if not geo_reader or not ip:
         return default_info
 
     try:
@@ -173,7 +169,7 @@ def get_location_info(ip: str, geo_reader) -> dict:
 
 
 def test_proxy(proxy_data: dict, port_offset: int):
-    """تست اتصال واقعی + تست دانلود ۱ مگابایتی با sing-box"""
+    """تست اتصال + استخراج IP خروجی واقعی (مشابه ShadowTest) + تست سرعت اختیاری"""
     local_port = 20000 + (port_offset % 30000)
     cfg = {
         "log": {"level": "panic"},
@@ -210,14 +206,22 @@ def test_proxy(proxy_data: dict, port_offset: int):
         )
         time.sleep(1.0)
 
-        # مرحله ۱: تست اتصال واقعی (معادل ShadowTest)
-        resp = requests.get(
-            "http://cp.cloudflare.com/generate_204",
+        # مرحله ۱: تست اتصال واقعی و گرفتن IP خروجی سرور (دقیقاً مشابه ShadowTest)
+        trace = requests.get(
+            "https://1.1.1.1/cdn-cgi/trace",
             proxies=proxies,
             timeout=CONNECT_TIMEOUT,
         )
-        if resp.status_code != 204:
-            return False, 0.0
+        if trace.status_code != 200:
+            return False, 0.0, None
+
+        ip_match = re.search(r"ip=([^\s]+)", trace.text)
+        if not ip_match:
+            return False, 0.0, None
+        exit_ip = ip_match.group(1).strip()
+
+        if not ENABLE_SPEED_TEST:
+            return True, 0.0, exit_ip
 
         # مرحله ۲: تست دانلود واقعی ۱ مگابایتی
         start_time = time.time()
@@ -228,7 +232,7 @@ def test_proxy(proxy_data: dict, port_offset: int):
             stream=True,
         )
         if dl.status_code != 200:
-            return False, 0.0
+            return False, 0.0, exit_ip
 
         downloaded = 0
         for chunk in dl.iter_content(chunk_size=65536):
@@ -237,15 +241,15 @@ def test_proxy(proxy_data: dict, port_offset: int):
 
         elapsed = time.time() - start_time
         if downloaded < DOWNLOAD_BYTES or elapsed <= 0:
-            return False, 0.0
+            return False, 0.0, exit_ip
 
         speed_kbps = round((downloaded / 1024) / elapsed, 1)
         if speed_kbps < MIN_SPEED_KBPS:
-            return False, speed_kbps
+            return False, speed_kbps, exit_ip
 
-        return True, speed_kbps
+        return True, speed_kbps, exit_ip
     except Exception:
-        return False, 0.0
+        return False, 0.0, None
     finally:
         if proc:
             proc.terminate()
@@ -257,8 +261,17 @@ def test_proxy(proxy_data: dict, port_offset: int):
             os.remove(tmp.name)
 
 
-def generate_outputs(db: dict):
-    """ساخت خروجی‌های کلی، تفکیک کشور و تفکیک پورت با تگ دقیق لوکیشن"""
+def save_sub_pair(base_path: str, links: list):
+    """ذخیره همزمان فایل متنی و فایل Base64 سابسکریپشن"""
+    plain = "\n".join(links)
+    with open(f"{base_path}.txt", "w", encoding="utf-8") as f:
+        f.write(plain)
+    with open(f"{base_path}_base64.txt", "w", encoding="utf-8") as f:
+        f.write(base64.b64encode(plain.encode("utf-8")).decode("utf-8"))
+
+
+def generate_subs(state: dict):
+    """تولید فایل‌های سابسکریپشن کلی، به تفکیک کشور و به تفکیک پورت"""
     if os.path.exists(OUTPUT_DIR):
         shutil.rmtree(OUTPUT_DIR)
     os.makedirs(os.path.join(OUTPUT_DIR, "by_country"), exist_ok=True)
@@ -268,9 +281,8 @@ def generate_outputs(db: dict):
     by_country = {}
     by_port = {}
 
-    # مرتب‌سازی بر اساس بالاترین Uptime و سپس بیشترین سرعت دانلود
     sorted_items = sorted(
-        db.values(),
+        state.values(),
         key=lambda x: (x.get("uptime", 0), x.get("speed_kbps", 0)),
         reverse=True,
     )
@@ -279,7 +291,6 @@ def generate_outputs(db: dict):
         if not item.get("is_active"):
             continue
 
-        # تگ نهایی دقیقاً مشابه خروجی Shadowmere (مثلاً: 🇫🇷 Paris, IDF, France)
         tag = item.get("location_tag", "🌐 Unknown")
         tagged_url = f"{item['url']}#{urllib.parse.quote(tag)}"
 
@@ -287,34 +298,27 @@ def generate_outputs(db: dict):
         by_country.setdefault(item.get("country_code", "XX"), []).append(tagged_url)
         by_port.setdefault(str(item["port"]), []).append(tagged_url)
 
-    # ۱. خروجی کل سرورهای فعال
-    all_plain = "\n".join(active_links)
-    with open(os.path.join(OUTPUT_DIR, "all.txt"), "w", encoding="utf-8") as f:
-        f.write(all_plain)
-    with open(os.path.join(OUTPUT_DIR, "all_base64.txt"), "w", encoding="utf-8") as f:
-        f.write(base64.b64encode(all_plain.encode()).decode())
+    # ساب کل سرورهای سالم
+    save_sub_pair(os.path.join(OUTPUT_DIR, "all"), active_links)
 
-    # ۲. خروجی تفکیک‌شده بر اساس کشور
+    # ساب به تفکیک کشور (هم متنی هم Base64)
     for country, links in by_country.items():
-        with open(os.path.join(OUTPUT_DIR, "by_country", f"{country}.txt"), "w", encoding="utf-8") as f:
-            f.write("\n".join(links))
+        save_sub_pair(os.path.join(OUTPUT_DIR, "by_country", country), links)
 
-    # ۳. خروجی تفکیک‌شده بر اساس پورت
+    # ساب به تفکیک پورت
     for port, links in by_port.items():
-        with open(os.path.join(OUTPUT_DIR, "by_port", f"{port}.txt"), "w", encoding="utf-8") as f:
-            f.write("\n".join(links))
+        save_sub_pair(os.path.join(OUTPUT_DIR, "by_port", port), links)
 
-    print(f"[*] Generated outputs: {len(active_links)} active proxies across {len(by_country)} countries.")
+    print(f"[*] Generated subs: {len(active_links)} active proxies across {len(by_country)} countries.")
 
 
 def main():
-    db = load_db()
+    state = load_state()
     polled = poll_subscriptions()
-    print(f"[*] Existing in DB (unique IP:Port): {len(db)} | Polled unique: {len(polled)}")
+    print(f"[*] Existing in state: {len(state)} | Polled unique: {len(polled)}")
 
-    # افزودن سرورهای جدیدی که IP:Port آن‌ها در دیتابیس نیست
-    new_keys = [k for k in polled.keys() if k not in db][:MAX_NEW_PER_RUN]
-    to_test = {**db, **{k: polled[k] for k in new_keys}}
+    new_keys = [k for k in polled.keys() if k not in state][:MAX_NEW_PER_RUN]
+    to_test = {**state, **{k: polled[k] for k in new_keys}}
 
     geo_reader = geoip2.database.Reader(GEOIP_DB) if os.path.exists(GEOIP_DB) else None
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -329,31 +333,37 @@ def main():
             key = futures[future]
             results[key] = future.result()
 
-    updated_db = {}
-    for key, (is_ok, speed_kbps) in results.items():
-        if key in db:
-            # سرور قدیمی
-            entry = db[key]
+    updated_state = {}
+    for key, (is_ok, speed_kbps, exit_ip) in results.items():
+        if key in state:
+            entry = state[key]
             entry["times_checked"] += 1
             if is_ok:
                 entry["times_succeeded"] += 1
                 entry["speed_kbps"] = speed_kbps
+                # اگر IP خروجی تغییر کرده، لوکیشن را آپدیت کن
+                if exit_ip and exit_ip != entry.get("exit_ip"):
+                    loc = get_location_info(exit_ip, geo_reader)
+                    entry["exit_ip"] = exit_ip
+                    entry["country_code"] = loc["country_code"]
+                    entry["location_tag"] = loc["location_tag"]
+
             entry["uptime"] = round((entry["times_succeeded"] / entry["times_checked"]) * 100, 1)
             entry["is_active"] = is_ok
             entry["last_checked"] = now_iso
 
             if entry["times_checked"] >= MIN_CHECKS_BEFORE_PRUNE and entry["uptime"] < MIN_UPTIME_PERCENT:
                 continue
-            updated_db[key] = entry
+            updated_state[key] = entry
         else:
-            # سرور جدید: فقط در صورت قبولی در تست اتصال و دانلود وارد دیتابیس می‌شود
             if is_ok:
                 data = polled[key]
-                loc = get_location_info(data["ip"], geo_reader)
-                updated_db[key] = {
+                loc = get_location_info(exit_ip or data["entry_ip"], geo_reader)
+                updated_state[key] = {
                     "key": key,
                     "url": data["url"],
-                    "ip": data["ip"],
+                    "entry_ip": data["entry_ip"],
+                    "exit_ip": exit_ip,
                     "host": data["host"],
                     "port": data["port"],
                     "method": data["method"],
@@ -371,8 +381,8 @@ def main():
     if geo_reader:
         geo_reader.close()
 
-    save_db(updated_db)
-    generate_outputs(updated_db)
+    save_state(updated_state)
+    generate_subs(updated_state)
 
 
 if __name__ == "__main__":
