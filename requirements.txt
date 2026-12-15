@@ -1,3 +1,4 @@
 requests
 PySocks
+requests[socks]
 geoip2
