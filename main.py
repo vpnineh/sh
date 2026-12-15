@@ -6,6 +6,7 @@ import base64
 import socket
 import shutil
 import tempfile
+import ipaddress
 import subprocess
 import urllib.parse
 import random
@@ -17,23 +18,40 @@ import geoip2.database
 
 # ================= تنظیمات اصلی =================
 SUBS_FILE = "subscriptions.txt"
-STATE_FILE = "state.json"      # نگهداری آمار Uptime بین اجراها
-OUTPUT_DIR = "sub"             # پوشه نهایی فایل‌های سابسکریپشن
+STATE_FILE = "state.json"      # نگهداری آمار پایداری و سرعت بین اجراها
+OUTPUT_DIR = "sub"             # پوشه خروجی فایل‌های سابسکریپشن
 SINGBOX_BIN = "./sing-box"
 GEOIP_DB = "GeoLite2-City.mmdb"
 
-# منطق پایداری و حذف (مشابه Shadowmere)
-MIN_CHECKS_BEFORE_PRUNE = 3    # حداقل دفعات تست قبل از حذف سرور ضعیف
-MIN_UPTIME_PERCENT = 30.0      # حداقل درصد پایداری برای ماندن
-MAX_NEW_PER_RUN = 500          # سقف کانفیگ‌های جدید در هر اجرا
-MAX_WORKERS = 25               # تعداد تست هم‌زمان
+# منطق پایداری و مدیریت ظرفیت
+MIN_CHECKS_BEFORE_PRUNE = 3    # حداقل دفعات تست قبل از حذف دائمی سرور ضعیف
+MIN_UPTIME_PERCENT = 35.0      # حداقل درصد پایداری برای ماندن در چرخه
+MAX_TRACKED_PROXIES = 1500     # سقف کل سرورهای ذخیره‌شده در state.json
+MAX_NEW_PER_RUN = 400          # سقف تست کانفیگ‌های جدید در هر اجرا
+MAX_WORKERS = 30               # تعداد تست هم‌زمان
 
-# تنظیمات تست اتصال و سرعت
-CONNECT_TIMEOUT = 8            # تایم‌اوت گرفتن IP خروجی (ثانیه)
-ENABLE_SPEED_TEST = False      # برای فیلتر سرعت (مثل 50 KB/s) این گزینه را True کنید
-DOWNLOAD_BYTES = 262144        # حجم تست دانلود (256 کیلوبایت)
-DOWNLOAD_TIMEOUT = 12          # تایم‌اوت دانلود (ثانیه)
-MIN_SPEED_KBPS = 50            # حداقل سرعت قابل قبول (KB/s)
+# تنظیمات فیلتر کیفیت، تاخیر و سرعت
+CONNECT_TIMEOUT = 6            # حداکثر زمان مجاز برای برقراری اتصال اولیه (ثانیه)
+MAX_LATENCY_MS = 3500          # حذف سرورهای با پینگ/تاخیر بالاتر از این مقدار (میلی‌ثانیه)
+ENABLE_SPEED_TEST = True       # فعال‌سازی تست سرعت واقعی
+DOWNLOAD_BYTES = 524288        # حجم تست دانلود: 512 کیلوبایت
+DOWNLOAD_TIMEOUT = 10          # حداکثر زمان مجاز برای دانلود 512 کیلوبایت (ثانیه)
+MIN_SPEED_KBPS = 150           # حداقل سرعت قابل قبول برای ورود به لیست (KB/s)
+FAST_SPEED_KBPS = 350          # حداقل سرعت برای قرارگیری در فایل ویژه fast.txt (KB/s)
+STABLE_MIN_UPTIME = 80.0       # حداقل آپتایم برای قرارگیری در فایل ویژه stable.txt
+
+# رمزنگاری‌های استاندارد و پشتیبانی‌شده در sing-box
+SUPPORTED_METHODS = {
+    "2022-blake3-aes-128-gcm",
+    "2022-blake3-aes-256-gcm",
+    "2022-blake3-chacha20-poly1305",
+    "aes-128-gcm",
+    "aes-192-gcm",
+    "aes-256-gcm",
+    "chacha20-ietf-poly1305",
+    "xchacha20-ietf-poly1305",
+    "none",
+}
 # ================================================
 
 
@@ -46,6 +64,15 @@ def country_code_to_flag(code: str) -> str:
     if not code or len(code) != 2:
         return "🌐"
     return "".join(chr(127397 + ord(c)) for c in code.upper())
+
+
+def is_valid_public_ip(ip_str: str) -> bool:
+    """بررسی عمومی و معتبر بودن IP (حذف آدرس‌های لوکال، خصوصی و رزرو‌شده)"""
+    try:
+        ip_obj = ipaddress.ip_address(ip_str.strip("[]"))
+        return ip_obj.is_global
+    except ValueError:
+        return False
 
 
 def load_state() -> dict:
@@ -63,22 +90,38 @@ def save_state(state: dict):
         json.dump(state, f, indent=2, ensure_ascii=False)
 
 
-def resolve_ip(host: str):
-    """پشتیبانی از IPv4 و IPv6"""
-    try:
-        info = socket.getaddrinfo(host, None)
-        return info[0][4][0] if info else None
-    except Exception:
-        return None
+def get_runner_ip() -> str:
+    """دریافت IP مستقیم سرور اجراکننده برای جلوگیری از ثبت پروکسی‌های بدون تغییر IP"""
+    for url in ["https://api.ipify.org", "http://www.cloudflare.com/cdn-cgi/trace"]:
+        try:
+            r = requests.get(url, timeout=5)
+            if r.status_code == 200:
+                if "ip=" in r.text:
+                    m = re.search(r"ip=([^\s]+)", r.text)
+                    if m:
+                        return m.group(1).strip()
+                else:
+                    return r.text.strip()
+        except Exception:
+            continue
+    return ""
 
 
-def parse_ss(link: str):
-    """استانداردسازی لینک Shadowsocks و ساخت کلید یکتا"""
+def parse_ss_syntax(link: str):
+    """مرحله ۱: اعتبارسنجی ساختار لینک، پورت و نوع رمزنگاری (بدون درخواست شبکه)"""
     try:
         clean_link = link.split("#")[0].strip()
         if not clean_link.startswith("ss://"):
             return None
-        body = clean_link[5:].split("?")[0]
+
+        # حذف لینک‌های نیازمند پلاگین خارجی (مثل v2ray-plugin) که بدون تنظیمات اضافه متصل نمی‌شوند
+        if "?" in clean_link:
+            base_part, query_part = clean_link[5:].split("?", 1)
+            if "plugin=" in query_part.lower():
+                return None
+            body = base_part
+        else:
+            body = clean_link[5:]
 
         if "@" in body:
             userinfo, hostport = body.rsplit("@", 1)
@@ -91,25 +134,35 @@ def parse_ss(link: str):
             userinfo, hostport = decoded.rsplit("@", 1)
             method, password = userinfo.split(":", 1)
 
+        method = method.lower().strip()
+        if method not in SUPPORTED_METHODS or not password:
+            return None
+
+        # بررسی طول کلید در رمزنگاری‌های استاندارد SS-2022
+        if method.startswith("2022-blake3-"):
+            try:
+                raw_key = base64.b64decode(fix_b64(password))
+                expected_len = 16 if "128" in method else 32
+                if len(raw_key) != expected_len:
+                    return None
+            except Exception:
+                return None
+
         if ":" not in hostport:
             return None
         host, port_str = hostport.rsplit(":", 1)
-        host = host.strip("[]")
+        host = host.strip("[]").strip()
         port = int(port_str)
 
-        entry_ip = resolve_ip(host)
-        if not entry_ip:
+        if not host or not (1 <= port <= 65535):
             return None
 
-        dedup_key = f"{entry_ip}:{port}"
         b64_cred = base64.urlsafe_b64encode(f"{method}:{password}".encode()).decode().rstrip("=")
         formatted_host = f"[{host}]" if ":" in host else host
         normalized_url = f"ss://{b64_cred}@{formatted_host}:{port}"
 
         return {
-            "key": dedup_key,
             "url": normalized_url,
-            "entry_ip": entry_ip,
             "host": host,
             "port": port,
             "method": method,
@@ -119,18 +172,33 @@ def parse_ss(link: str):
         return None
 
 
+def resolve_host(host: str):
+    """حل DNS با پشتیبانی از IPv4 و IPv6 و اعتبارسنجی عمومی بودن IP"""
+    try:
+        if is_valid_public_ip(host):
+            return host
+        info = socket.getaddrinfo(host, None)
+        for item in info:
+            ip_candidate = item[4][0]
+            if is_valid_public_ip(ip_candidate):
+                return ip_candidate
+        return None
+    except Exception:
+        return None
+
+
 def poll_subscriptions() -> dict:
-    """دریافت و تجمیع کانفیگ‌ها از فایل subscriptions.txt"""
-    found_proxies = {}
+    """دریافت، پارس، حل DNS موازی و یکتاسازی کانفیگ‌ها"""
     if not os.path.exists(SUBS_FILE):
         print(f"[!] File {SUBS_FILE} not found!")
-        return found_proxies
+        return {}
 
     with open(SUBS_FILE, "r", encoding="utf-8") as f:
         urls = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
     print(f"[*] Found {len(urls)} subscription URLs in {SUBS_FILE}")
     headers = {"User-Agent": "Mozilla/5.0"}
+    raw_candidates = {}
 
     for url in urls:
         try:
@@ -144,22 +212,54 @@ def poll_subscriptions() -> dict:
                     pass
 
             raw_links = re.findall(r"ss://[^\s\"'<>]+", content)
-            added_from_url = 0
+            valid_syntax = 0
             for raw in raw_links:
-                parsed = parse_ss(raw)
-                if parsed and parsed["key"] not in found_proxies:
-                    found_proxies[parsed["key"]] = parsed
-                    added_from_url += 1
+                parsed = parse_ss_syntax(raw)
+                if parsed:
+                    raw_key = f"{parsed['host'].lower()}:{parsed['port']}"
+                    if raw_key not in raw_candidates:
+                        raw_candidates[raw_key] = parsed
+                        valid_syntax += 1
 
-            print(f"    -> {url[:60]}... | raw ss: {len(raw_links)} | new unique: {added_from_url}")
+            print(f"    -> {url[:55]}... | raw: {len(raw_links)} | valid syntax: {valid_syntax}")
         except Exception as e:
             print(f"[!] Error polling {url}: {e}")
+
+    # حل موازی DNS برای تمام دامنه‌های منحصربه‌فرد
+    unique_hosts = list({item["host"] for item in raw_candidates.values()})
+    print(f"[*] Resolving DNS for {len(unique_hosts)} unique hosts in parallel...")
+    host_to_ip = {}
+
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+        future_map = {executor.submit(resolve_host, h): h for h in unique_hosts}
+        for fut in as_completed(future_map):
+            h = future_map[fut]
+            ip = fut.result()
+            if ip:
+                host_to_ip[h] = ip
+
+    found_proxies = {}
+    for item in raw_candidates.values():
+        entry_ip = host_to_ip.get(item["host"])
+        if not entry_ip:
+            continue
+        dedup_key = f"{entry_ip}:{item['port']}"
+        if dedup_key not in found_proxies:
+            found_proxies[dedup_key] = {
+                "key": dedup_key,
+                "url": item["url"],
+                "entry_ip": entry_ip,
+                "host": item["host"],
+                "port": item["port"],
+                "method": item["method"],
+                "password": item["password"],
+            }
 
     return found_proxies
 
 
 def get_location_info(ip: str, geo_reader) -> dict:
-    """تشخیص پرچم، شهر، استان و کشور بر اساس IP خروجی واقعی"""
+    """تشخیص کشور، شهر و پرچم بر اساس IP خروجی واقعی"""
     default_info = {"country_code": "XX", "location_tag": "🌐 Unknown"}
     if not geo_reader or not ip:
         return default_info
@@ -183,8 +283,22 @@ def get_location_info(ip: str, geo_reader) -> dict:
         return default_info
 
 
-def test_proxy(proxy_data: dict, port_offset: int):
-    """تست اتصال + استخراج IP خروجی واقعی (مشابه ShadowTest) + تست سرعت اختیاری"""
+def wait_for_local_port(port: int, proc: subprocess.Popen, timeout: float = 1.5) -> bool:
+    """انتظار هوشمند تا لحظه آماده شدن پورت لوکال sing-box (بدون تاخیر ثابت)"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return False
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.settimeout(0.1)
+            if s.connect_ex(("127.0.0.1", port)) == 0:
+                return True
+        time.sleep(0.05)
+    return False
+
+
+def test_proxy(proxy_data: dict, port_offset: int, runner_ip: str):
+    """تست چندمرحله‌ای: اتصال + جلوگیری از نشت IP + پینگ واقعی + سرعت دانلود از ۲ منبع"""
     local_port = 20000 + (port_offset % 30000)
     cfg = {
         "log": {"level": "panic"},
@@ -219,54 +333,92 @@ def test_proxy(proxy_data: dict, port_offset: int):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        time.sleep(0.6)
-        if proc.poll() is not None:
-            return False, 0.0, None
+        if not wait_for_local_port(local_port, proc):
+            return False, 0.0, 0, None
 
-        # مرحله ۱: تست اتصال واقعی و گرفتن IP خروجی سرور (مشابه ShadowTest)
-        trace = requests.get(
-            "http://www.cloudflare.com/cdn-cgi/trace",
-            proxies=proxies,
-            timeout=CONNECT_TIMEOUT,
-        )
-        if trace.status_code != 200:
-            return False, 0.0, None
+        # مرحله ۱: تست اتصال، اندازه‌گیری تاخیر (Latency) و دریافت IP خروجی
+        exit_ip = None
+        latency_ms = 0
 
-        ip_match = re.search(r"ip=([^\s]+)", trace.text)
-        if not ip_match:
-            return False, 0.0, None
-        exit_ip = ip_match.group(1).strip()
+        for trace_url in ["http://www.cloudflare.com/cdn-cgi/trace", "http://api.ipify.org"]:
+            try:
+                t0 = time.perf_counter()
+                resp = requests.get(trace_url, proxies=proxies, timeout=CONNECT_TIMEOUT)
+                elapsed_ms = int((time.perf_counter() - t0) * 1000)
+                if resp.status_code == 200:
+                    if "ip=" in resp.text:
+                        m = re.search(r"ip=([^\s]+)", resp.text)
+                        candidate_ip = m.group(1).strip() if m else ""
+                    else:
+                        candidate_ip = resp.text.strip()
+
+                    if is_valid_public_ip(candidate_ip):
+                        exit_ip = candidate_ip
+                        latency_ms = elapsed_ms
+                        break
+            except Exception:
+                continue
+
+        if not exit_ip:
+            return False, 0.0, 0, None
+
+        # رد کردن پروکسی‌هایی که IP را تغییر نمی‌دهند (Transparent / Leak)
+        if runner_ip and exit_ip == runner_ip:
+            return False, 0.0, latency_ms, None
+
+        # فیلتر تاخیر بیش از حد
+        if latency_ms > MAX_LATENCY_MS:
+            return False, 0.0, latency_ms, exit_ip
 
         if not ENABLE_SPEED_TEST:
-            return True, 0.0, exit_ip
+            return True, 0.0, latency_ms, exit_ip
 
-        # مرحله ۲: تست دانلود واقعی (در صورت فعال بودن)
-        start_time = time.time()
-        dl = requests.get(
+        # مرحله ۲: تست پهنای باند واقعی از ۲ منبع مستقل (با جداسازی زمان هندشیک از دانلود)
+        speed_urls = [
             f"https://speed.cloudflare.com/__down?bytes={DOWNLOAD_BYTES}",
-            proxies=proxies,
-            timeout=DOWNLOAD_TIMEOUT,
-            stream=True,
-        )
-        if dl.status_code != 200:
-            return False, 0.0, exit_ip
+            "https://fsn1-speed.hetzner.com/100MB.bin",
+        ]
 
-        downloaded = 0
-        for chunk in dl.iter_content(chunk_size=65536):
-            if chunk:
-                downloaded += len(chunk)
+        best_speed = 0.0
+        for test_url in speed_urls:
+            dl = None
+            try:
+                dl = requests.get(
+                    test_url,
+                    proxies=proxies,
+                    timeout=(CONNECT_TIMEOUT, DOWNLOAD_TIMEOUT),
+                    stream=True,
+                )
+                if dl.status_code != 200:
+                    continue
 
-        elapsed = time.time() - start_time
-        if downloaded < DOWNLOAD_BYTES or elapsed <= 0:
-            return False, 0.0, exit_ip
+                downloaded = 0
+                dl_start = time.perf_counter()
+                for chunk in dl.iter_content(chunk_size=65536):
+                    if chunk:
+                        downloaded += len(chunk)
+                        if downloaded >= DOWNLOAD_BYTES:
+                            break
 
-        speed_kbps = round((downloaded / 1024) / elapsed, 1)
-        if speed_kbps < MIN_SPEED_KBPS:
-            return False, speed_kbps, exit_ip
+                dl_elapsed = time.perf_counter() - dl_start
+                if downloaded >= DOWNLOAD_BYTES and dl_elapsed > 0:
+                    speed_kbps = round((downloaded / 1024) / dl_elapsed, 1)
+                    if speed_kbps > best_speed:
+                        best_speed = speed_kbps
+                    if best_speed >= MIN_SPEED_KBPS:
+                        break
+            except Exception:
+                continue
+            finally:
+                if dl:
+                    dl.close()
 
-        return True, speed_kbps, exit_ip
+        if best_speed < MIN_SPEED_KBPS:
+            return False, best_speed, latency_ms, exit_ip
+
+        return True, best_speed, latency_ms, exit_ip
     except Exception:
-        return False, 0.0, None
+        return False, 0.0, 0, None
     finally:
         if proc:
             proc.terminate()
@@ -276,6 +428,14 @@ def test_proxy(proxy_data: dict, port_offset: int):
                 proc.kill()
         if os.path.exists(tmp.name):
             os.remove(tmp.name)
+
+
+def compute_quality_score(item: dict) -> float:
+    """محاسبه امتیاز ترکیبی کیفیت بر اساس سرعت، پایداری و پینگ"""
+    speed = item.get("speed_kbps", 0.0)
+    uptime = item.get("uptime", 0.0)
+    latency = item.get("latency_ms", 1000)
+    return round((speed * 0.6) + (uptime * 2.0) - (latency * 0.05), 2)
 
 
 def save_sub_pair(base_path: str, links: list):
@@ -288,34 +448,47 @@ def save_sub_pair(base_path: str, links: list):
 
 
 def generate_subs(state: dict):
-    """تولید فایل‌های سابسکریپشن کلی، به تفکیک کشور و به تفکیک پورت"""
+    """تولید فایل‌های سابسکریپشن رتبه‌بندی‌شده: کلی، پرسرعت، پایدار، کشور و پورت"""
     if os.path.exists(OUTPUT_DIR):
         shutil.rmtree(OUTPUT_DIR)
     os.makedirs(os.path.join(OUTPUT_DIR, "by_country"), exist_ok=True)
     os.makedirs(os.path.join(OUTPUT_DIR, "by_port"), exist_ok=True)
 
-    active_links = []
+    active_items = [item for item in state.values() if item.get("is_active")]
+    sorted_items = sorted(active_items, key=compute_quality_score, reverse=True)
+
+    all_links = []
+    fast_links = []
+    stable_links = []
     by_country = {}
     by_port = {}
 
-    sorted_items = sorted(
-        state.values(),
-        key=lambda x: (x.get("uptime", 0), x.get("speed_kbps", 0)),
-        reverse=True,
-    )
-
     for item in sorted_items:
-        if not item.get("is_active"):
-            continue
+        loc_tag = item.get("location_tag", "🌐 Unknown")
+        speed = item.get("speed_kbps", 0)
+        latency = item.get("latency_ms", 0)
 
-        tag = item.get("location_tag", "🌐 Unknown")
-        tagged_url = f"{item['url']}#{urllib.parse.quote(tag)}"
+        if ENABLE_SPEED_TEST and speed > 0:
+            full_tag = f"{loc_tag} | {int(speed)}KB/s | {latency}ms"
+        else:
+            full_tag = f"{loc_tag} | {latency}ms"
 
-        active_links.append(tagged_url)
+        tagged_url = f"{item['url']}#{urllib.parse.quote(full_tag)}"
+
+        all_links.append(tagged_url)
+
+        if ENABLE_SPEED_TEST and speed >= FAST_SPEED_KBPS:
+            fast_links.append(tagged_url)
+
+        if item.get("uptime", 0) >= STABLE_MIN_UPTIME and item.get("times_checked", 0) >= 2:
+            stable_links.append(tagged_url)
+
         by_country.setdefault(item.get("country_code", "XX"), []).append(tagged_url)
         by_port.setdefault(str(item["port"]), []).append(tagged_url)
 
-    save_sub_pair(os.path.join(OUTPUT_DIR, "all"), active_links)
+    save_sub_pair(os.path.join(OUTPUT_DIR, "all"), all_links)
+    save_sub_pair(os.path.join(OUTPUT_DIR, "fast"), fast_links)
+    save_sub_pair(os.path.join(OUTPUT_DIR, "stable"), stable_links)
 
     for country, links in by_country.items():
         save_sub_pair(os.path.join(OUTPUT_DIR, "by_country", country), links)
@@ -323,7 +496,10 @@ def generate_subs(state: dict):
     for port, links in by_port.items():
         save_sub_pair(os.path.join(OUTPUT_DIR, "by_port", port), links)
 
-    print(f"[*] Generated subs: {len(active_links)} active proxies across {len(by_country)} countries.")
+    print(
+        f"[*] Generated subs -> All: {len(all_links)} | Fast: {len(fast_links)} | "
+        f"Stable: {len(stable_links)} | Countries: {len(by_country)}"
+    )
 
 
 def main():
@@ -331,9 +507,10 @@ def main():
         print(f"[!] Error: {SINGBOX_BIN} binary not found!")
         return
 
+    runner_ip = get_runner_ip()
     state = load_state()
     polled = poll_subscriptions()
-    print(f"[*] Existing in state: {len(state)} | Polled unique: {len(polled)}")
+    print(f"[*] Existing in state: {len(state)} | Polled valid unique: {len(polled)}")
 
     new_keys = [k for k in polled.keys() if k not in state]
     random.shuffle(new_keys)
@@ -353,24 +530,25 @@ def main():
 
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
         futures = {
-            executor.submit(test_proxy, data, idx): key
+            executor.submit(test_proxy, data, idx, runner_ip): key
             for idx, (key, data) in enumerate(to_test.items())
         }
         for future in as_completed(futures):
             key = futures[future]
             results[key] = future.result()
 
-    passed_count = sum(1 for ok, _, _ in results.values() if ok)
-    print(f"[*] Test finished: {passed_count}/{len(results)} proxies passed.")
+    passed_count = sum(1 for ok, _, _, _ in results.values() if ok)
+    print(f"[*] Test finished: {passed_count}/{len(results)} proxies passed all quality filters.")
 
     updated_state = {}
-    for key, (is_ok, speed_kbps, exit_ip) in results.items():
+    for key, (is_ok, speed_kbps, latency_ms, exit_ip) in results.items():
         if key in state:
             entry = state[key]
             entry["times_checked"] += 1
             if is_ok:
                 entry["times_succeeded"] += 1
                 entry["speed_kbps"] = speed_kbps
+                entry["latency_ms"] = latency_ms
                 if exit_ip and exit_ip != entry.get("exit_ip"):
                     loc = get_location_info(exit_ip, geo_reader)
                     entry["exit_ip"] = exit_ip
@@ -400,6 +578,7 @@ def main():
                     "country_code": loc["country_code"],
                     "location_tag": loc["location_tag"],
                     "speed_kbps": speed_kbps,
+                    "latency_ms": latency_ms,
                     "times_checked": 1,
                     "times_succeeded": 1,
                     "uptime": 100.0,
@@ -409,6 +588,15 @@ def main():
 
     if geo_reader:
         geo_reader.close()
+
+    # محدودسازی حجم state.json با نگه داشتن باکیفیت‌ترین سرورها
+    if len(updated_state) > MAX_TRACKED_PROXIES:
+        top_keys = sorted(
+            updated_state.keys(),
+            key=lambda k: compute_quality_score(updated_state[k]),
+            reverse=True,
+        )[:MAX_TRACKED_PROXIES]
+        updated_state = {k: updated_state[k] for k in top_keys}
 
     save_state(updated_state)
     generate_subs(updated_state)
