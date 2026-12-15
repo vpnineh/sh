@@ -1,4 +1,4 @@
-name: Shadowmere Serverless Engine
+name: Serverless Engine
 
 on:
   schedule:
@@ -25,9 +25,11 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Download sing-box
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          URL=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest | jq -r '.assets[] | select(.name | test("linux-amd64\\.tar\\.gz$")) | .browser_download_url' | head -n 1)
-          curl -L "$URL" -o sing-box.tar.gz
+          URL=$(gh api repos/SagerNet/sing-box/releases/latest --jq '.assets[] | select(.name | test("linux-amd64\\.tar\\.gz$")) | .browser_download_url' | head -n 1)
+          curl -fL "$URL" -o sing-box.tar.gz
           tar -xzf sing-box.tar.gz
           mv sing-box-*/sing-box ./sing-box
           chmod +x ./sing-box
@@ -35,7 +37,7 @@ jobs:
 
       - name: Download GeoLite2 City Database
         run: |
-          curl -L "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb" -o GeoLite2-City.mmdb
+          curl -fL "https://github.com/P3TERX/GeoLite.mmdb/raw/download/GeoLite2-City.mmdb" -o GeoLite2-City.mmdb || true
 
       - name: Run main.py
         run: python main.py
@@ -47,5 +49,5 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add state.json sub/
+          git add state.json sub/ 2>/dev/null || true
           git diff --quiet && git diff --staged --quiet || (git commit -m "Update proxy state and subscriptions" && git push)
