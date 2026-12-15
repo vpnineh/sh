@@ -1,3 +1,12 @@
-https://raw.githubusercontent.com/barry-far/V2ray-Configs/main/Splitted-By-Protocol/ss.txt
-https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/refs/heads/main/Protocols/ss.txt
 https://shadowmere.xyz/api/sub/
+# خروجی رسمی خود Shadowmere (تست‌شده و زنده)
+https://shadowmere.xyz/api/sub
+
+# ساب اختصاصی Shadowsocks مخزن MatinGhanbari (فیلترشده و آپدیت هر ۱۵ دقیقه)
+https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/ss.txt
+
+# ساب اختصاصی Shadowsocks مخزن mohammadaz2 (تست‌شده با TCP و آپدیت ساعتی)
+https://raw.githubusercontent.com/mohammadaz2/v2rayConfigsForYou/main/sub/ss.txt
+
+# تجمیع‌کننده سرعت‌سنجی‌شده Au1rxx (اسکریپت شما خودکار فقط ss ها را جدا می‌کند)
+https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/v2ray-base64.txt
