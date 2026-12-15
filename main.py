@@ -37,7 +37,7 @@ ENABLE_SPEED_TEST = True       # فعال‌سازی تست سرعت واقعی
 DOWNLOAD_BYTES = 524288        # حجم تست دانلود: 512 کیلوبایت
 DOWNLOAD_TIMEOUT = 10          # حداکثر زمان مجاز برای دانلود 512 کیلوبایت (ثانیه)
 MIN_SPEED_KBPS = 150           # حداقل سرعت قابل قبول برای ورود به لیست (KB/s)
-FAST_SPEED_KBPS = 1200          # حداقل سرعت برای قرارگیری در فایل ویژه fast.txt (KB/s)
+FAST_SPEED_KBPS = 1200         # حداقل سرعت برای قرارگیری در فایل ویژه fast.txt (KB/s)
 STABLE_MIN_UPTIME = 80.0       # حداقل آپتایم برای قرارگیری در فایل ویژه stable.txt
 
 # رمزنگاری‌های استاندارد و پشتیبانی‌شده در sing-box
@@ -107,14 +107,55 @@ def get_runner_ip() -> str:
     return ""
 
 
+def build_normalized_ss(host: str, port, method: str, password: str, plugin: str = ""):
+    """اعتبارسنجی مشترک برای لینک‌های ss:// و آبجکت‌های JSON و ساخت لینک استاندارد"""
+    try:
+        if plugin and str(plugin).strip():
+            return None
+
+        host = str(host).strip("[]").strip()
+        port = int(port)
+        method = str(method).lower().strip()
+        password = str(password).strip()
+
+        if not host or not (1 <= port <= 65535):
+            return None
+
+        if method not in SUPPORTED_METHODS or not password:
+            return None
+
+        # بررسی طول کلید در رمزنگاری‌های استاندارد SS-2022
+        if method.startswith("2022-blake3-"):
+            try:
+                raw_key = base64.b64decode(fix_b64(password))
+                expected_len = 16 if "128" in method else 32
+                if len(raw_key) != expected_len:
+                    return None
+            except Exception:
+                return None
+
+        b64_cred = base64.urlsafe_b64encode(f"{method}:{password}".encode()).decode().rstrip("=")
+        formatted_host = f"[{host}]" if ":" in host else host
+        normalized_url = f"ss://{b64_cred}@{formatted_host}:{port}"
+
+        return {
+            "url": normalized_url,
+            "host": host,
+            "port": port,
+            "method": method,
+            "password": password,
+        }
+    except Exception:
+        return None
+
+
 def parse_ss_syntax(link: str):
-    """مرحله ۱: اعتبارسنجی ساختار لینک، پورت و نوع رمزنگاری (بدون درخواست شبکه)"""
+    """استخراج و اعتبارسنجی لینک‌های متنی ss://"""
     try:
         clean_link = link.split("#")[0].strip()
         if not clean_link.startswith("ss://"):
             return None
 
-        # حذف لینک‌های نیازمند پلاگین خارجی (مثل v2ray-plugin) که بدون تنظیمات اضافه متصل نمی‌شوند
         if "?" in clean_link:
             base_part, query_part = clean_link[5:].split("?", 1)
             if "plugin=" in query_part.lower():
@@ -134,42 +175,53 @@ def parse_ss_syntax(link: str):
             userinfo, hostport = decoded.rsplit("@", 1)
             method, password = userinfo.split(":", 1)
 
-        method = method.lower().strip()
-        if method not in SUPPORTED_METHODS or not password:
-            return None
-
-        # بررسی طول کلید در رمزنگاری‌های استاندارد SS-2022
-        if method.startswith("2022-blake3-"):
-            try:
-                raw_key = base64.b64decode(fix_b64(password))
-                expected_len = 16 if "128" in method else 32
-                if len(raw_key) != expected_len:
-                    return None
-            except Exception:
-                return None
-
         if ":" not in hostport:
             return None
         host, port_str = hostport.rsplit(":", 1)
-        host = host.strip("[]").strip()
-        port = int(port_str)
 
-        if not host or not (1 <= port <= 65535):
-            return None
-
-        b64_cred = base64.urlsafe_b64encode(f"{method}:{password}".encode()).decode().rstrip("=")
-        formatted_host = f"[{host}]" if ":" in host else host
-        normalized_url = f"ss://{b64_cred}@{formatted_host}:{port}"
-
-        return {
-            "url": normalized_url,
-            "host": host,
-            "port": port,
-            "method": method,
-            "password": password,
-        }
+        return build_normalized_ss(host, port_str, method, password)
     except Exception:
         return None
+
+
+def extract_from_json_payload(data) -> tuple[int, list]:
+    """استخراج کانفیگ‌ها از خروجی JSON (مانند API سایت Shadowmere و استاندارد SIP008)"""
+    items = []
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        if isinstance(data.get("servers"), list):
+            items = data["servers"]
+        elif "server" in data and "server_port" in data:
+            items = [data]
+
+    parsed_list = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        host = item.get("server") or item.get("host") or item.get("address")
+        port = item.get("server_port") or item.get("port")
+        method = item.get("method") or item.get("cipher")
+        password = item.get("password")
+        plugin = item.get("plugin") or ""
+
+        parsed = build_normalized_ss(host, port, method, password, plugin)
+        if parsed:
+            parsed_list.append(parsed)
+
+    return len(items), parsed_list
+
+
+def fetch_subscription_content(url: str, session: requests.Session) -> str:
+    """دریافت محتوای سابسکریپشن با هدرهای استاندارد JSON/Browser و مسیر پشتیبان برای خطای 403"""
+    r = session.get(url, timeout=15)
+    if r.status_code == 403 and "raw.githubusercontent.com" not in url:
+        # تلاش مجدد از طریق رله عمومی در صورت مسدود شدن IP دیتاسنتر گیت‌هاب توسط کلودفلر
+        proxy_fetch_url = f"https://api.allorigins.win/raw?url={urllib.parse.quote(url, safe='')}"
+        r = session.get(proxy_fetch_url, timeout=18)
+
+    r.raise_for_status()
+    return r.text.strip()
 
 
 def resolve_host(host: str):
@@ -188,7 +240,7 @@ def resolve_host(host: str):
 
 
 def poll_subscriptions() -> dict:
-    """دریافت، پارس، حل DNS موازی و یکتاسازی کانفیگ‌ها"""
+    """دریافت، تشخیص خودکار فرمت (JSON / Base64 / Plain)، حل DNS موازی و یکتاسازی"""
     if not os.path.exists(SUBS_FILE):
         print(f"[!] File {SUBS_FILE} not found!")
         return {}
@@ -197,31 +249,66 @@ def poll_subscriptions() -> dict:
         urls = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
     print(f"[*] Found {len(urls)} subscription URLs in {SUBS_FILE}")
-    headers = {"User-Agent": "Mozilla/5.0"}
+
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+
     raw_candidates = {}
 
     for url in urls:
         try:
-            r = requests.get(url, headers=headers, timeout=15)
-            r.raise_for_status()
-            content = r.text.strip()
-            if "ss://" not in content:
-                try:
-                    content = base64.b64decode(fix_b64(content)).decode("utf-8", errors="ignore")
-                except Exception:
-                    pass
-
-            raw_links = re.findall(r"ss://[^\s\"'<>]+", content)
+            content = fetch_subscription_content(url, session)
+            fmt_label = "text"
+            raw_count = 0
             valid_syntax = 0
-            for raw in raw_links:
-                parsed = parse_ss_syntax(raw)
-                if parsed:
-                    raw_key = f"{parsed['host'].lower()}:{parsed['port']}"
-                    if raw_key not in raw_candidates:
-                        raw_candidates[raw_key] = parsed
-                        valid_syntax += 1
 
-            print(f"    -> {url[:55]}... | raw: {len(raw_links)} | valid syntax: {valid_syntax}")
+            # حالت ۱: بررسی فرمت JSON (مانند خروجی /api/sub/ در Shadowmere)
+            json_handled = False
+            if content.startswith("[") or content.startswith("{"):
+                try:
+                    json_data = json.loads(content)
+                    raw_count, parsed_items = extract_from_json_payload(json_data)
+                    fmt_label = "json"
+                    json_handled = True
+                    for parsed in parsed_items:
+                        raw_key = f"{parsed['host'].lower()}:{parsed['port']}"
+                        if raw_key not in raw_candidates:
+                            raw_candidates[raw_key] = parsed
+                            valid_syntax += 1
+                except Exception:
+                    json_handled = False
+
+            # حالت ۲: فرمت متنی یا Base64 حاوی لینک‌های ss://
+            if not json_handled:
+                if "ss://" not in content:
+                    try:
+                        decoded_text = base64.b64decode(fix_b64(content)).decode("utf-8", errors="ignore")
+                        if "ss://" in decoded_text:
+                            content = decoded_text
+                            fmt_label = "base64"
+                    except Exception:
+                        pass
+
+                raw_links = re.findall(r"ss://[^\s\"'<>]+", content)
+                raw_count = len(raw_links)
+                for raw in raw_links:
+                    parsed = parse_ss_syntax(raw)
+                    if parsed:
+                        raw_key = f"{parsed['host'].lower()}:{parsed['port']}"
+                        if raw_key not in raw_candidates:
+                            raw_candidates[raw_key] = parsed
+                            valid_syntax += 1
+
+            print(
+                f"    -> {url[:52]}... | format: {fmt_label} | raw: {raw_count} | valid: {valid_syntax}"
+            )
         except Exception as e:
             print(f"[!] Error polling {url}: {e}")
 
