@@ -1,6 +1,6 @@
 https://shadowmere.xyz/api/sub/
-# خروجی رسمی خود Shadowmere (تست‌شده و زنده)
-https://shadowmere.xyz/api/sub
+
+https://raw.githubusercontent.com/BIN-Network/Free-VPN-Configs/main/catalog/all.txt
 
 # ساب اختصاصی Shadowsocks مخزن MatinGhanbari (فیلترشده و آپدیت هر ۱۵ دقیقه)
 https://raw.githubusercontent.com/MatinGhanbari/v2ray-configs/main/subscriptions/filtered/subs/ss.txt
