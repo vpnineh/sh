@@ -16,7 +16,7 @@ import geoip2.database
 
 # ================= تنظیمات اصلی =================
 SUBS_FILE = "subscriptions.txt"
-STATE_FILE = "state.json"      # فقط برای نگه داشتن آمار Uptime بین اجراها
+STATE_FILE = "state.json"      # نگهداری آمار Uptime بین اجراها
 OUTPUT_DIR = "sub"             # پوشه نهایی فایل‌های سابسکریپشن
 SINGBOX_BIN = "./sing-box"
 GEOIP_DB = "GeoLite2-City.mmdb"
@@ -24,15 +24,15 @@ GEOIP_DB = "GeoLite2-City.mmdb"
 # منطق پایداری و حذف (مشابه Shadowmere)
 MIN_CHECKS_BEFORE_PRUNE = 3    # حداقل دفعات تست قبل از حذف سرور ضعیف
 MIN_UPTIME_PERCENT = 30.0      # حداقل درصد پایداری برای ماندن
-MAX_NEW_PER_RUN = 150          # سقف کانفیگ‌های جدید در هر اجرا
-MAX_WORKERS = 15               # تعداد تست هم‌زمان
+MAX_NEW_PER_RUN = 500          # سقف کانفیگ‌های جدید در هر اجرا
+MAX_WORKERS = 25               # تعداد تست هم‌زمان
 
 # تنظیمات تست اتصال و سرعت
-CONNECT_TIMEOUT = 6            # تایم‌اوت گرفتن IP خروجی (ثانیه)
-ENABLE_SPEED_TEST = True       # اگر False باشد، دقیقاً مثل Shadowmere فقط اتصال را چک می‌کند
-DOWNLOAD_BYTES = 1048576       # حجم تست دانلود (1 مگابایت)
-DOWNLOAD_TIMEOUT = 15          # تایم‌اوت دانلود (ثانیه)
-MIN_SPEED_KBPS = 150           # حداقل سرعت قابل قبول (KB/s)
+CONNECT_TIMEOUT = 8            # تایم‌اوت گرفتن IP خروجی (ثانیه)
+ENABLE_SPEED_TEST = False      # برای فیلتر سرعت (مثل 50 KB/s) این گزینه را True کنید
+DOWNLOAD_BYTES = 262144        # حجم تست دانلود (256 کیلوبایت)
+DOWNLOAD_TIMEOUT = 12          # تایم‌اوت دانلود (ثانیه)
+MIN_SPEED_KBPS = 50            # حداقل سرعت قابل قبول (KB/s)
 # ================================================
 
 
@@ -63,8 +63,10 @@ def save_state(state: dict):
 
 
 def resolve_ip(host: str):
+    """پشتیبانی از IPv4 و IPv6"""
     try:
-        return socket.gethostbyname(host)
+        info = socket.getaddrinfo(host, None)
+        return info[0][4][0] if info else None
     except Exception:
         return None
 
@@ -100,7 +102,8 @@ def parse_ss(link: str):
 
         dedup_key = f"{entry_ip}:{port}"
         b64_cred = base64.urlsafe_b64encode(f"{method}:{password}".encode()).decode().rstrip("=")
-        normalized_url = f"ss://{b64_cred}@{host}:{port}"
+        formatted_host = f"[{host}]" if ":" in host else host
+        normalized_url = f"ss://{b64_cred}@{formatted_host}:{port}"
 
         return {
             "key": dedup_key,
@@ -119,24 +122,34 @@ def poll_subscriptions() -> dict:
     """دریافت و تجمیع کانفیگ‌ها از فایل subscriptions.txt"""
     found_proxies = {}
     if not os.path.exists(SUBS_FILE):
+        print(f"[!] File {SUBS_FILE} not found!")
         return found_proxies
 
     with open(SUBS_FILE, "r", encoding="utf-8") as f:
         urls = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
+    print(f"[*] Found {len(urls)} subscription URLs in {SUBS_FILE}")
+
     for url in urls:
         try:
             r = requests.get(url, timeout=15)
+            r.raise_for_status()
             content = r.text.strip()
             if "ss://" not in content:
                 try:
                     content = base64.b64decode(fix_b64(content)).decode("utf-8", errors="ignore")
                 except Exception:
                     pass
-            for raw in re.findall(r"ss://[^\s\"'<>]+", content):
+
+            raw_links = re.findall(r"ss://[^\s\"'<>]+", content)
+            added_from_url = 0
+            for raw in raw_links:
                 parsed = parse_ss(raw)
                 if parsed and parsed["key"] not in found_proxies:
                     found_proxies[parsed["key"]] = parsed
+                    added_from_url += 1
+
+            print(f"    -> {url[:60]}... | raw ss: {len(raw_links)} | new unique: {added_from_url}")
         except Exception as e:
             print(f"[!] Error polling {url}: {e}")
 
@@ -204,11 +217,13 @@ def test_proxy(proxy_data: dict, port_offset: int):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        time.sleep(1.0)
+        time.sleep(0.6)
+        if proc.poll() is not None:
+            return False, 0.0, None
 
-        # مرحله ۱: تست اتصال واقعی و گرفتن IP خروجی سرور (دقیقاً مشابه ShadowTest)
+        # مرحله ۱: تست اتصال واقعی و گرفتن IP خروجی سرور (مشابه ShadowTest)
         trace = requests.get(
-            "https://1.1.1.1/cdn-cgi/trace",
+            "http://www.cloudflare.com/cdn-cgi/trace",
             proxies=proxies,
             timeout=CONNECT_TIMEOUT,
         )
@@ -223,7 +238,7 @@ def test_proxy(proxy_data: dict, port_offset: int):
         if not ENABLE_SPEED_TEST:
             return True, 0.0, exit_ip
 
-        # مرحله ۲: تست دانلود واقعی ۱ مگابایتی
+        # مرحله ۲: تست دانلود واقعی (در صورت فعال بودن)
         start_time = time.time()
         dl = requests.get(
             f"https://speed.cloudflare.com/__down?bytes={DOWNLOAD_BYTES}",
@@ -298,14 +313,11 @@ def generate_subs(state: dict):
         by_country.setdefault(item.get("country_code", "XX"), []).append(tagged_url)
         by_port.setdefault(str(item["port"]), []).append(tagged_url)
 
-    # ساب کل سرورهای سالم
     save_sub_pair(os.path.join(OUTPUT_DIR, "all"), active_links)
 
-    # ساب به تفکیک کشور (هم متنی هم Base64)
     for country, links in by_country.items():
         save_sub_pair(os.path.join(OUTPUT_DIR, "by_country", country), links)
 
-    # ساب به تفکیک پورت
     for port, links in by_port.items():
         save_sub_pair(os.path.join(OUTPUT_DIR, "by_port", port), links)
 
@@ -313,12 +325,17 @@ def generate_subs(state: dict):
 
 
 def main():
+    if not os.path.exists(SINGBOX_BIN):
+        print(f"[!] Error: {SINGBOX_BIN} binary not found!")
+        return
+
     state = load_state()
     polled = poll_subscriptions()
     print(f"[*] Existing in state: {len(state)} | Polled unique: {len(polled)}")
 
     new_keys = [k for k in polled.keys() if k not in state][:MAX_NEW_PER_RUN]
     to_test = {**state, **{k: polled[k] for k in new_keys}}
+    print(f"[*] Testing {len(to_test)} proxies ({len(state)} existing + {len(new_keys)} new)...")
 
     geo_reader = geoip2.database.Reader(GEOIP_DB) if os.path.exists(GEOIP_DB) else None
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -333,6 +350,9 @@ def main():
             key = futures[future]
             results[key] = future.result()
 
+    passed_count = sum(1 for ok, _, _ in results.values() if ok)
+    print(f"[*] Test finished: {passed_count}/{len(results)} proxies passed.")
+
     updated_state = {}
     for key, (is_ok, speed_kbps, exit_ip) in results.items():
         if key in state:
@@ -341,7 +361,6 @@ def main():
             if is_ok:
                 entry["times_succeeded"] += 1
                 entry["speed_kbps"] = speed_kbps
-                # اگر IP خروجی تغییر کرده، لوکیشن را آپدیت کن
                 if exit_ip and exit_ip != entry.get("exit_ip"):
                     loc = get_location_info(exit_ip, geo_reader)
                     entry["exit_ip"] = exit_ip
