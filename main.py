@@ -130,10 +130,11 @@ def poll_subscriptions() -> dict:
         urls = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
     print(f"[*] Found {len(urls)} subscription URLs in {SUBS_FILE}")
+    headers = {"User-Agent": "Mozilla/5.0"}
 
     for url in urls:
         try:
-            r = requests.get(url, timeout=15)
+            r = requests.get(url, headers=headers, timeout=15)
             r.raise_for_status()
             content = r.text.strip()
             if "ss://" not in content:
@@ -340,7 +341,13 @@ def main():
     to_test = {**state, **{k: polled[k] for k in new_keys}}
     print(f"[*] Testing {len(to_test)} proxies ({len(state)} existing + {len(new_keys)} new)...")
 
-    geo_reader = geoip2.database.Reader(GEOIP_DB) if os.path.exists(GEOIP_DB) else None
+    geo_reader = None
+    if os.path.exists(GEOIP_DB):
+        try:
+            geo_reader = geoip2.database.Reader(GEOIP_DB)
+        except Exception as e:
+            print(f"[!] Warning: Could not open {GEOIP_DB}: {e}")
+
     now_iso = datetime.now(timezone.utc).isoformat()
     results = {}
 
