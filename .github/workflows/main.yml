@@ -8,9 +8,15 @@ on:
 permissions:
   contents: write
 
+# جلوگیری از اجرای هم‌زمان دو ورک‌فلو و تداخل در git push
+concurrency:
+  group: shadowmere-updater
+  cancel-in-progress: false
+
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Checkout repository
@@ -49,5 +55,11 @@ jobs:
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add state.json sub/ 2>/dev/null || true
-          git diff --quiet && git diff --staged --quiet || (git commit -m "Update proxy state and subscriptions" && git push)
+          git add -A state.json sub/
+          if ! git diff --staged --quiet; then
+            git commit -m "Update proxy state and subscriptions"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push
+          else
+            echo "No changes to commit."
+          fi
