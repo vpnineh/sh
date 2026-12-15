@@ -1,5 +1,3 @@
 https://shadowmere.xyz/api/sub/
 https://raw.githubusercontent.com/BIN-Network/Free-VPN-Configs/main/catalog/all.txt
 https://raw.githubusercontent.com/snakem982/proxypool/refs/heads/main/source/v2ray-2.txt
-#https://raw.githubusercontent.com/Danialsamadi/v2go/main/AllConfigsSub.txt
-#https://raw.githubusercontent.com/MhdiTaheri/V2rayCollector/main/sub/ssbase64
