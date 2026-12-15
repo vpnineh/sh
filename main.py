@@ -8,6 +8,7 @@ import shutil
 import tempfile
 import subprocess
 import urllib.parse
+import random
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
@@ -333,7 +334,9 @@ def main():
     polled = poll_subscriptions()
     print(f"[*] Existing in state: {len(state)} | Polled unique: {len(polled)}")
 
-    new_keys = [k for k in polled.keys() if k not in state][:MAX_NEW_PER_RUN]
+    new_keys = [k for k in polled.keys() if k not in state]
+    random.shuffle(new_keys)
+    new_keys = new_keys[:MAX_NEW_PER_RUN]
     to_test = {**state, **{k: polled[k] for k in new_keys}}
     print(f"[*] Testing {len(to_test)} proxies ({len(state)} existing + {len(new_keys)} new)...")
 
