@@ -2,7 +2,7 @@ name: Serverless Engine
 
 on:
   schedule:
-    - cron: '0 * * * *'  # اجرا هر ۱ ساعت یک‌بار
+    - cron: '23 * * * *'  # اجرا هر ۱ ساعت یک‌بار
   workflow_dispatch:     # قابلیت اجرای دستی
 
 permissions:
